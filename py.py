@@ -2,11 +2,26 @@ from pathlib import Path
 import os
 import json
 import asyncio
+import csv
 import nodriver as uc
 
 TARGET_URL = "https://www.doordash.com/store/starbucks-hanover-24674958/19506747/?event_type=autocomplete&pickup=false"
 PROFILE_DIR = Path("doordash_profile")
 CHROME_PATH = os.environ.get("CHROME_PATH", "/usr/bin/google-chrome")
+OUTPUT_CSV = Path("doordash_modifier_rows.csv")
+CSV_FIELDS = [
+    "category",
+    "product_name",
+    "section_name",
+    "section_meta",
+    "option_name",
+    "option_price",
+    "option_details",
+    "control_type",
+    "selected",
+    "quantity",
+    "raw_text",
+]
 
 
 def log(msg: str) -> None:
@@ -29,6 +44,52 @@ def unwrap_js_list(values):
     if not isinstance(values, list):
         return []
     return [unwrap_js_value(v) for v in values]
+
+
+def initialize_output_csv(path: Path = OUTPUT_CSV) -> None:
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+
+
+def append_modifier_rows(rows: list[dict], path: Path = OUTPUT_CSV) -> None:
+    if not rows:
+        return
+
+    with path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in CSV_FIELDS})
+
+
+def log_modifier_rows(rows: list[dict], title: str) -> None:
+    if not rows:
+        log(f"  No modifier rows extracted for: {title}")
+        return
+
+    log(f"  Extracted {len(rows)} modifier rows for: {title}")
+    current_section = None
+
+    for row in rows:
+        section_name = row.get("section_name", "") or "[Unknown section]"
+        section_meta = row.get("section_meta", "")
+
+        if section_name != current_section:
+            suffix = f" ({section_meta})" if section_meta else ""
+            log(f"    Section: {section_name}{suffix}")
+            current_section = section_name
+
+        price = row.get("option_price", "") or "-"
+        details = row.get("option_details", "")
+        quantity = row.get("quantity", "")
+        selected = row.get("selected", "")
+        extra_bits = [f"price={price}", f"type={row.get('control_type', '') or '-'}", f"selected={selected}"]
+        if quantity not in ("", None):
+            extra_bits.append(f"qty={quantity}")
+        if details:
+            extra_bits.append(f"details={details}")
+
+        log(f"      - {row.get('option_name', '[no option name]')} | " + " | ".join(extra_bits))
 
 
 async def browser_wait(tab, seconds: float):
@@ -1033,6 +1094,345 @@ async def select_first_required_modal_option(tab, title: str, retries: int = 3) 
     return last_result
 
 
+async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) -> list[dict]:
+    title_json = json.dumps(title)
+    category_json = json.dumps(category)
+
+    script = f"""
+    (() => {{
+        try {{
+            const normalize = (s) =>
+                (s || "")
+                    .replace(/\\s+/g, " ")
+                    .replace(/\\u00a0/g, " ")
+                    .trim();
+
+            const normalizeLower = (s) => normalize(s).toLowerCase();
+
+            const getLines = (el) => {{
+                const text = (el && (el.innerText || el.textContent || "")) || "";
+                return text
+                    .split(/\\n+/)
+                    .map((line) => normalize(line))
+                    .filter(Boolean);
+            }};
+
+            const getText = (el) => normalize(
+                (el && (el.innerText || el.textContent || el.getAttribute?.("aria-label"))) || ""
+            );
+
+            const isVisible = (el) => {{
+                if (!el || !(el instanceof Element)) return false;
+                if (el.hidden) return false;
+
+                const style = getComputedStyle(el);
+                if (
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    style.opacity === "0"
+                ) {{
+                    return false;
+                }}
+
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }};
+
+            const getOptionPrice = (text) => {{
+                const match = normalize(text).match(/\\+?\\$\\d+(?:\\.\\d{{2}})?(?:\\s+each\\s+after\\s+\\d+)?/i);
+                return match ? match[0] : "";
+            }};
+
+            const findModalRoot = () => {{
+                const closeWanted = normalizeLower("Close " + {title_json});
+                const closeButtons = [...document.querySelectorAll('button[aria-label]')].filter((btn) => {{
+                    const aria = normalizeLower(btn.getAttribute("aria-label"));
+                    return aria.startsWith("close ");
+                }});
+
+                let closeBtn = closeButtons.find(
+                    (btn) => normalizeLower(btn.getAttribute("aria-label")) === closeWanted
+                );
+
+                if (!closeBtn) closeBtn = closeButtons[0];
+                if (!closeBtn) return null;
+
+                const dialogMatch = closeBtn.closest('[role="dialog"], [aria-modal="true"]');
+                if (dialogMatch) return dialogMatch;
+
+                let node = closeBtn.parentElement;
+                while (node && node !== document.body) {{
+                    if (node.querySelector('input, label[for], h3, button')) return node;
+                    node = node.parentElement;
+                }}
+
+                return closeBtn.parentElement;
+            }};
+
+            const modal = findModalRoot();
+            if (!modal) {{
+                return JSON.stringify({{
+                    success: false,
+                    reason: "modifier_modal_not_found",
+                    rows: [],
+                }});
+            }}
+
+            const headers = [];
+
+            const requiredMarkers = [...modal.querySelectorAll("*")].filter((el) => {{
+                if (!isVisible(el)) return false;
+                const text = normalizeLower(el.innerText || el.textContent);
+                return text.includes("required") && text.includes("select");
+            }}).sort((a, b) => getText(a).length - getText(b).length);
+
+            if (requiredMarkers.length) {{
+                const marker = requiredMarkers[0];
+                let sectionRoot = null;
+                let node = marker;
+                while (node && node !== modal) {{
+                    if (node.querySelector('input[type="radio"], [role="radio"]')) {{
+                        sectionRoot = node;
+                        break;
+                    }}
+                    node = node.parentElement;
+                }}
+
+                headers.push({{
+                    name: "Size",
+                    meta: getText(marker),
+                    el: marker,
+                    root: sectionRoot || marker.parentElement || modal,
+                }});
+            }}
+
+            for (const h3 of modal.querySelectorAll("h3")) {{
+                if (!isVisible(h3)) continue;
+
+                const name = getText(h3);
+                if (!name) continue;
+                if (normalizeLower(name) === "size") continue;
+
+                const headerContainer =
+                    h3.closest('[class*="accordion-item-header-content"]') ||
+                    h3.closest("[data-scroll-selector]") ||
+                    h3.parentElement;
+
+                const metaLines = getLines(headerContainer).filter((line) => line !== name);
+                const meta = metaLines.join(" | ");
+
+                headers.push({{
+                    name,
+                    meta,
+                    el: h3,
+                    root: headerContainer || h3.parentElement || modal,
+                }});
+            }}
+
+            headers.sort((a, b) => {{
+                if (a.el === b.el) return 0;
+                const relation = a.el.compareDocumentPosition(b.el);
+                if (relation & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+                if (relation & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+                return 0;
+            }});
+
+            const getNearestSection = (rowEl, controlType) => {{
+                let chosen = null;
+                for (const header of headers) {{
+                    const relation = header.el.compareDocumentPosition(rowEl);
+                    if (relation & Node.DOCUMENT_POSITION_FOLLOWING || header.el === rowEl) {{
+                        chosen = header;
+                    }}
+                }}
+
+                if (chosen) return chosen;
+
+                return {{
+                    name: controlType === "radio" ? "Size" : "Ungrouped",
+                    meta: "",
+                    el: modal,
+                    root: modal,
+                }};
+            }};
+
+            const cleanOptionLines = (lines, section) => {{
+                return lines.filter((line) => {{
+                    const lower = normalizeLower(line);
+                    if (!line) return false;
+                    if (line === section.name) return false;
+                    if (section.meta && line === section.meta) return false;
+                    if (lower === "(optional)" || lower === "optional") return false;
+                    if (lower === "(required)" || lower === "required") return false;
+                    if (lower.startsWith("select ")) return false;
+                    if (lower === "includes customization") return false;
+                    if (lower === "your recommended options") return false;
+                    if (/^#\\d+/.test(line)) return false;
+                    if (/^ordered recently/i.test(line)) return false;
+                    if (/^\\+?\\$\\d/.test(line)) return false;
+                    if (line === "•") return false;
+                    return true;
+                }});
+            }};
+
+            const rows = [];
+            const seen = new Set();
+
+            const addRow = (rowEl, controlType, selected = false, quantity = "") => {{
+                if (!rowEl || !isVisible(rowEl)) return;
+
+                const section = getNearestSection(rowEl, controlType);
+                const lines = getLines(rowEl);
+                if (!lines.length) return;
+
+                const optionLines = cleanOptionLines(lines, section);
+                const optionName = optionLines[0] || lines[0] || "";
+                if (!optionName) return;
+
+                const price = getOptionPrice(lines.join(" "));
+                const detailLines = lines.filter((line) => (
+                    line !== optionName &&
+                    line !== price &&
+                    line !== section.name &&
+                    line !== section.meta
+                ));
+                const optionDetails = detailLines
+                    .filter((line) => {{
+                        const lower = normalizeLower(line);
+                        return (
+                            lower !== "(optional)" &&
+                            lower !== "optional" &&
+                            lower !== "(required)" &&
+                            lower !== "required" &&
+                            !lower.startsWith("select ") &&
+                            lower !== "•"
+                        );
+                    }})
+                    .join(" | ");
+
+                const key = [
+                    section.name,
+                    optionName,
+                    price,
+                    controlType,
+                ].join("||");
+                if (seen.has(key)) return;
+                seen.add(key);
+
+                rows.push({{
+                    category: {category_json},
+                    product_name: {title_json},
+                    section_name: section.name,
+                    section_meta: section.meta,
+                    option_name: optionName,
+                    option_price: price,
+                    option_details: optionDetails,
+                    control_type: controlType,
+                    selected: Boolean(selected),
+                    quantity: quantity === null || quantity === undefined ? "" : String(quantity),
+                    raw_text: lines.join(" | "),
+                }});
+            }};
+
+            for (const label of modal.querySelectorAll("label[for]")) {{
+                if (!isVisible(label)) continue;
+                const targetId = label.getAttribute("for");
+                if (!targetId) continue;
+
+                const escaped = window.CSS && CSS.escape ? CSS.escape(targetId) : targetId.replace(/"/g, '\\"');
+                const control = modal.querySelector(`#${{escaped}}`);
+                if (!control) continue;
+
+                const type = normalizeLower(control.getAttribute("type") || control.getAttribute("role") || "input");
+                if (type !== "radio" && type !== "checkbox") continue;
+
+                addRow(label, type, !!control.checked);
+            }}
+
+            for (const numberInput of modal.querySelectorAll('input[type="number"]')) {{
+                if (!isVisible(numberInput)) continue;
+
+                let row = numberInput.parentElement;
+                while (row && row !== modal) {{
+                    const text = getText(row);
+                    const buttonCount = row.querySelectorAll("button").length;
+                    const hasHeader = !!row.querySelector("h3");
+                    if (text && buttonCount >= 2 && !hasHeader) break;
+                    row = row.parentElement;
+                }}
+
+                if (!row || row === modal) continue;
+
+                const quantity = normalize(numberInput.value || "");
+                const numericQuantity = Number(quantity || "0");
+                addRow(row, "stepper", numericQuantity > 0, quantity);
+            }}
+
+            return JSON.stringify({{
+                success: true,
+                reason: "modifier_rows_extracted",
+                rows,
+            }});
+        }} catch (e) {{
+            return JSON.stringify({{
+                success: false,
+                reason: "modifier_extract_exception:" + String(e),
+                rows: [],
+            }});
+        }}
+    }})();
+    """
+
+    raw = await tab.evaluate(script)
+    raw = unwrap_js_value(raw)
+
+    if isinstance(raw, str) and raw:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {
+                "success": False,
+                "reason": "invalid_json_from_modifier_extract",
+                "rows": [],
+            }
+    else:
+        data = {
+            "success": False,
+            "reason": "empty_modifier_extract_result",
+            "rows": [],
+        }
+
+    if data.get("success") is not True:
+        log(f"  Modifier extraction failed: {title} (reason={data.get('reason')})")
+        return []
+
+    rows = data.get("rows", [])
+    if not isinstance(rows, list):
+        return []
+
+    clean_rows = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        clean_rows.append(
+            {
+                "category": str(row.get("category", category) or category),
+                "product_name": str(row.get("product_name", title) or title),
+                "section_name": str(row.get("section_name", "") or ""),
+                "section_meta": str(row.get("section_meta", "") or ""),
+                "option_name": str(row.get("option_name", "") or ""),
+                "option_price": str(row.get("option_price", "") or ""),
+                "option_details": str(row.get("option_details", "") or ""),
+                "control_type": str(row.get("control_type", "") or ""),
+                "selected": str(row.get("selected", "")),
+                "quantity": str(row.get("quantity", "") or ""),
+                "raw_text": str(row.get("raw_text", "") or ""),
+            }
+        )
+
+    return clean_rows
+
+
 async def close_open_item_modal(tab, title: str, retries: int = 10) -> bool:
     title_json = json.dumps(title)
 
@@ -1085,6 +1485,9 @@ async def main():
     browser = await start_browser()
 
     try:
+        initialize_output_csv()
+        log(f"Writing modifier rows to: {OUTPUT_CSV}")
+
         tab = await open_url(browser, TARGET_URL)
         await browser.wait(2.0)
 
@@ -1143,6 +1546,10 @@ async def main():
                     )
 
                 await browser.wait(0.4)
+
+                modifier_rows = await extract_modifier_rows_from_open_modal(tab, title, category)
+                log_modifier_rows(modifier_rows, title)
+                append_modifier_rows(modifier_rows)
 
                 closed = await close_open_item_modal(tab, title)
                 if closed:
