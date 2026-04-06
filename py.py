@@ -391,6 +391,648 @@ async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
     return False
 
 
+async def select_first_required_modal_option(tab, title: str, retries: int = 3) -> dict:
+    title_json = json.dumps(title)
+    last_result = {
+        "success": False,
+        "reason": "not_attempted",
+        "candidate_text": "",
+        "marker_text": "",
+        "before_selected": None,
+        "after_selected": None,
+    }
+
+    for attempt in range(1, retries + 1):
+        click_script = f"""
+        (() => {{
+            try {{
+                const normalize = (s) =>
+                    (s || "")
+                        .replace(/\\s+/g, " ")
+                        .replace(/\\u00a0/g, " ")
+                        .trim();
+
+                const normalizeLower = (s) => normalize(s).toLowerCase();
+
+                const isVisible = (el) => {{
+                    if (!el || !(el instanceof Element)) return false;
+                    if (el.hidden) return false;
+
+                    const style = getComputedStyle(el);
+                    if (
+                        style.display === "none" ||
+                        style.visibility === "hidden" ||
+                        style.opacity === "0" ||
+                        style.pointerEvents === "none"
+                    ) {{
+                        return false;
+                    }}
+
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+
+                const isDisabled = (el) => {{
+                    if (!el || !(el instanceof Element)) return true;
+                    if (el.matches(":disabled")) return true;
+
+                    let node = el;
+                    while (node && node !== document.body) {{
+                        if (
+                            node.getAttribute &&
+                            (
+                                node.getAttribute("aria-disabled") === "true" ||
+                                node.getAttribute("disabled") === "" ||
+                                node.hasAttribute("disabled")
+                            )
+                        ) {{
+                            return true;
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    return false;
+                }};
+
+                const getText = (el) => normalize(
+                    (el && (el.innerText || el.textContent || el.getAttribute?.("aria-label"))) || ""
+                );
+
+                const isSelected = (el) => {{
+                    if (!el || !(el instanceof Element)) return false;
+
+                    if (el.matches('[role="radio"]')) {{
+                        return el.getAttribute("aria-checked") === "true";
+                    }}
+
+                    if (el.matches('input[type="radio"]')) {{
+                        return el.checked;
+                    }}
+
+                    if (el.getAttribute("aria-checked") === "true") {{
+                        return true;
+                    }}
+
+                    if (el.querySelector('[role="radio"][aria-checked="true"]')) {{
+                        return true;
+                    }}
+
+                    if (el.querySelector('input[type="radio"]:checked')) {{
+                        return true;
+                    }}
+
+                    return false;
+                }};
+
+                const clickLikeUser = (el) => {{
+                    el.dispatchEvent(new MouseEvent("mouseover", {{ bubbles: true, cancelable: true, view: window }}));
+                    el.dispatchEvent(new MouseEvent("mousedown", {{ bubbles: true, cancelable: true, view: window }}));
+                    el.click();
+                    el.dispatchEvent(new MouseEvent("mouseup", {{ bubbles: true, cancelable: true, view: window }}));
+                }};
+
+                const closeWanted = normalizeLower("Close " + {title_json});
+                const closeButtons = [...document.querySelectorAll('button[aria-label]')].filter((btn) => {{
+                    const aria = normalizeLower(btn.getAttribute("aria-label"));
+                    return aria.startsWith("close ");
+                }});
+
+                let closeBtn = closeButtons.find(
+                    (btn) => normalizeLower(btn.getAttribute("aria-label")) === closeWanted
+                );
+
+                if (!closeBtn) {{
+                    closeBtn = closeButtons[0];
+                }}
+
+                if (!closeBtn) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "close_button_not_found",
+                        before_selected: null,
+                        after_selected: null,
+                    }});
+                }}
+
+                const controlSelector = '[role="radio"], input[type="radio"]';
+
+                const findModalRoot = () => {{
+                    const dialogMatch = closeBtn.closest('[role="dialog"], [aria-modal="true"]');
+                    if (dialogMatch) return {{ node: dialogMatch, source: "dialog_selector" }};
+
+                    let node = closeBtn.parentElement;
+                    while (node && node !== document.body) {{
+                        const rect = node.getBoundingClientRect();
+                        const area = rect.width * rect.height;
+                        const controlCount = node.querySelectorAll(controlSelector).length;
+                        if (controlCount > 0 && area >= 80000) {{
+                            return {{ node, source: "close_button_ancestor_with_controls" }};
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    node = closeBtn.parentElement;
+                    while (node && node !== document.body) {{
+                        if (node.querySelector(controlSelector)) {{
+                            return {{ node, source: "close_button_nearest_ancestor_with_controls" }};
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    return {{ node: closeBtn.parentElement, source: "close_button_parent_fallback" }};
+                }};
+
+                const modalInfo = findModalRoot();
+                const modal = modalInfo.node;
+
+                if (!modal) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "modal_root_not_found",
+                        before_selected: null,
+                        after_selected: null,
+                    }});
+                }}
+
+                const findSectionRootForMarker = (marker) => {{
+                    let node = marker;
+                    while (node && node !== modal) {{
+                        const controlCount = node.querySelectorAll(controlSelector).length;
+                        if (controlCount > 0) {{
+                            return node;
+                        }}
+                        node = node.parentElement;
+                    }}
+                    return null;
+                }};
+
+                const requiredMarkers = [...modal.querySelectorAll("*")].filter((el) => {{
+                    if (!isVisible(el)) return false;
+                    const text = normalizeLower(el.innerText || el.textContent);
+                    return text.includes("required") && text.includes("select 1");
+                }}).sort((a, b) => getText(a).length - getText(b).length);
+
+                let section = null;
+                let sectionReason = "";
+                let markerText = "";
+
+                for (const marker of requiredMarkers) {{
+                    const sectionRoot = findSectionRootForMarker(marker);
+                    if (sectionRoot) {{
+                        section = sectionRoot;
+                        sectionReason = "first_required_marker_section";
+                        markerText = getText(marker);
+                        break;
+                    }}
+                }}
+
+                if (!section) {{
+                    section = modal;
+                    sectionReason = "modal_fallback_no_required_marker";
+                }}
+
+                const findAssociatedLabel = (control) => {{
+                    if (!control || !(control instanceof Element)) return null;
+
+                    const wrappedLabel = control.closest("label");
+                    if (wrappedLabel && isVisible(wrappedLabel) && !isDisabled(wrappedLabel)) {{
+                        return wrappedLabel;
+                    }}
+
+                    if (control.matches('input[type="radio"]')) {{
+                        const labels = [...section.querySelectorAll("label[for]")];
+                        const linked = labels.find((label) => label.getAttribute("for") === control.id);
+                        if (linked && isVisible(linked) && !isDisabled(linked)) {{
+                            return linked;
+                        }}
+                    }}
+
+                    return null;
+                }};
+
+                const resolveClickTarget = (control) => {{
+                    if (!control) return null;
+                    const associatedLabel = findAssociatedLabel(control);
+                    if (associatedLabel) {{
+                        return associatedLabel;
+                    }}
+                    if (control.matches('[role="radio"]') && isVisible(control) && !isDisabled(control)) {{
+                        return control;
+                    }}
+
+                    let node = control.parentElement;
+                    while (node && node !== section && node !== modal) {{
+                        if (isVisible(node) && !isDisabled(node)) {{
+                            const rect = node.getBoundingClientRect();
+                            const text = getText(node);
+                            if (rect.width >= 40 && rect.height >= 18 && text) {{
+                                return node;
+                            }}
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    if (control.parentElement && isVisible(control.parentElement) && !isDisabled(control.parentElement)) {{
+                        return control.parentElement;
+                    }}
+
+                    return null;
+                }};
+
+                const seen = new Set();
+                const candidates = [];
+
+                for (const control of section.querySelectorAll(controlSelector)) {{
+                    const target = resolveClickTarget(control);
+                    if (!target) continue;
+
+                    const key = target;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+
+                    const text = getText(target);
+                    if (!text) continue;
+
+                    const selected = isSelected(target) || isSelected(control);
+                    candidates.push({{
+                        control,
+                        target,
+                        text,
+                        selected,
+                        tag: target.tagName.toLowerCase(),
+                    }});
+                }}
+
+                if (!candidates.length) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "no_visible_option_candidates_in_modal_section",
+                        marker_text: markerText,
+                        modal_source: modalInfo.source,
+                        section_source: sectionReason,
+                        before_selected: null,
+                        after_selected: null,
+                    }});
+                }}
+
+                const candidateIndex = candidates.findIndex((x) => !x.selected);
+                const candidate = candidateIndex >= 0 ? candidates[candidateIndex] : candidates[0];
+                const beforeSelected = isSelected(candidate.target) || isSelected(candidate.control);
+
+                candidate.target.scrollIntoView({{
+                    block: "nearest",
+                    inline: "nearest",
+                }});
+
+                clickLikeUser(candidate.target);
+
+                return JSON.stringify({{
+                    success: false,
+                    reason: beforeSelected
+                        ? "candidate_was_already_selected_before_click"
+                        : "clicked_candidate_waiting_for_verification",
+                    candidate_text: candidate.text,
+                    marker_text: markerText,
+                    modal_source: modalInfo.source,
+                    section_source: sectionReason,
+                    click_target_tag: candidate.tag,
+                    before_selected: beforeSelected,
+                    after_selected: null,
+                    candidate_index: candidateIndex >= 0 ? candidateIndex : 0,
+                    candidate_count: candidates.length,
+                }});
+            }} catch (e) {{
+                return JSON.stringify({{
+                    success: false,
+                    before_selected: null,
+                    after_selected: null,
+                    reason: "exception:" + String(e),
+                }});
+            }}
+        }})();
+        """
+
+        raw = await tab.evaluate(click_script)
+        raw = unwrap_js_value(raw)
+
+        if isinstance(raw, str) and raw:
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {
+                    "success": False,
+                    "reason": "invalid_json_from_selection_script",
+                    "before_selected": None,
+                    "after_selected": None,
+                }
+        else:
+            data = {
+                "success": False,
+                "reason": "empty_selection_script_result",
+                "before_selected": None,
+                "after_selected": None,
+            }
+
+        data["attempt"] = attempt
+
+        if data.get("reason", "").startswith("exception:") or data.get("reason") == "empty_selection_script_result":
+            last_result = data
+            await browser_wait(tab, 0.4)
+            continue
+
+        if data.get("reason") == "candidate_was_already_selected_before_click":
+            data["after_selected"] = True
+            last_result = data
+            return data
+
+        await browser_wait(tab, 0.4)
+
+        verify_script = f"""
+        (() => {{
+            try {{
+                const normalize = (s) =>
+                    (s || "")
+                        .replace(/\\s+/g, " ")
+                        .replace(/\\u00a0/g, " ")
+                        .trim();
+
+                const normalizeLower = (s) => normalize(s).toLowerCase();
+
+                const isVisible = (el) => {{
+                    if (!el || !(el instanceof Element)) return false;
+                    if (el.hidden) return false;
+
+                    const style = getComputedStyle(el);
+                    if (
+                        style.display === "none" ||
+                        style.visibility === "hidden" ||
+                        style.opacity === "0"
+                    ) {{
+                        return false;
+                    }}
+
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+
+                const isDisabled = (el) => {{
+                    if (!el || !(el instanceof Element)) return true;
+                    if (el.matches(":disabled")) return true;
+
+                    let node = el;
+                    while (node && node !== document.body) {{
+                        if (
+                            node.getAttribute &&
+                            (
+                                node.getAttribute("aria-disabled") === "true" ||
+                                node.hasAttribute("disabled")
+                            )
+                        ) {{
+                            return true;
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    return false;
+                }};
+
+                const getText = (el) => normalize(
+                    (el && (el.innerText || el.textContent || el.getAttribute?.("aria-label"))) || ""
+                );
+
+                const isSelected = (el) => {{
+                    if (!el || !(el instanceof Element)) return false;
+
+                    if (el.matches('[role="radio"]')) {{
+                        return el.getAttribute("aria-checked") === "true";
+                    }}
+
+                    if (el.matches('input[type="radio"]')) {{
+                        return el.checked;
+                    }}
+
+                    if (el.getAttribute("aria-checked") === "true") return true;
+                    if (el.querySelector('[role="radio"][aria-checked="true"]')) return true;
+                    if (el.querySelector('input[type="radio"]:checked')) return true;
+                    return false;
+                }};
+
+                const closeWanted = normalizeLower("Close " + {title_json});
+                const closeButtons = [...document.querySelectorAll('button[aria-label]')].filter((btn) => {{
+                    const aria = normalizeLower(btn.getAttribute("aria-label"));
+                    return aria.startsWith("close ");
+                }});
+
+                let closeBtn = closeButtons.find(
+                    (btn) => normalizeLower(btn.getAttribute("aria-label")) === closeWanted
+                );
+
+                if (!closeBtn) {{
+                    closeBtn = closeButtons[0];
+                }}
+
+                if (!closeBtn) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "verify_close_button_not_found",
+                        candidate_text: {json.dumps(data.get("candidate_text", ""))},
+                        marker_text: {json.dumps(data.get("marker_text", ""))},
+                        before_selected: {json.dumps(data.get("before_selected"))},
+                        after_selected: null,
+                    }});
+                }}
+
+                const controlSelector = '[role="radio"], input[type="radio"]';
+
+                const findModalRoot = () => {{
+                    const dialogMatch = closeBtn.closest('[role="dialog"], [aria-modal="true"]');
+                    if (dialogMatch) return dialogMatch;
+
+                    let node = closeBtn.parentElement;
+                    while (node && node !== document.body) {{
+                        if (node.querySelector(controlSelector)) return node;
+                        node = node.parentElement;
+                    }}
+
+                    return closeBtn.parentElement;
+                }};
+
+                const modal = findModalRoot();
+
+                if (!modal) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "verify_modal_root_not_found",
+                        candidate_text: {json.dumps(data.get("candidate_text", ""))},
+                        marker_text: {json.dumps(data.get("marker_text", ""))},
+                        before_selected: {json.dumps(data.get("before_selected"))},
+                        after_selected: null,
+                    }});
+                }}
+
+                const requiredMarkers = [...modal.querySelectorAll("*")].filter((el) => {{
+                    if (!isVisible(el)) return false;
+                    const text = normalizeLower(el.innerText || el.textContent);
+                    return text.includes("required") && text.includes("select 1");
+                }}).sort((a, b) => getText(a).length - getText(b).length);
+
+                let section = modal;
+                for (const marker of requiredMarkers) {{
+                    let node = marker;
+                    while (node && node !== modal) {{
+                        if (node.querySelector(controlSelector)) {{
+                            section = node;
+                            break;
+                        }}
+                        node = node.parentElement;
+                    }}
+                    if (section !== modal) break;
+                }}
+
+                const findAssociatedLabel = (control) => {{
+                    if (!control || !(control instanceof Element)) return null;
+
+                    const wrappedLabel = control.closest("label");
+                    if (wrappedLabel && isVisible(wrappedLabel) && !isDisabled(wrappedLabel)) {{
+                        return wrappedLabel;
+                    }}
+
+                    if (control.matches('input[type="radio"]')) {{
+                        const labels = [...section.querySelectorAll("label[for]")];
+                        const linked = labels.find((label) => label.getAttribute("for") === control.id);
+                        if (linked && isVisible(linked) && !isDisabled(linked)) {{
+                            return linked;
+                        }}
+                    }}
+
+                    return null;
+                }};
+
+                const resolveClickTarget = (control) => {{
+                    if (!control) return null;
+                    const associatedLabel = findAssociatedLabel(control);
+                    if (associatedLabel) {{
+                        return associatedLabel;
+                    }}
+                    if (control.matches('[role="radio"]') && isVisible(control) && !isDisabled(control)) {{
+                        return control;
+                    }}
+
+                    let node = control.parentElement;
+                    while (node && node !== section && node !== modal) {{
+                        if (isVisible(node) && !isDisabled(node)) {{
+                            const rect = node.getBoundingClientRect();
+                            const text = getText(node);
+                            if (rect.width >= 40 && rect.height >= 18 && text) {{
+                                return node;
+                            }}
+                        }}
+                        node = node.parentElement;
+                    }}
+
+                    if (control.parentElement && isVisible(control.parentElement) && !isDisabled(control.parentElement)) {{
+                        return control.parentElement;
+                    }}
+
+                    return null;
+                }};
+
+                const seen = new Set();
+                const candidates = [];
+
+                for (const control of section.querySelectorAll(controlSelector)) {{
+                    const target = resolveClickTarget(control);
+                    if (!target) continue;
+                    if (seen.has(target)) continue;
+                    seen.add(target);
+
+                    const text = getText(target);
+                    if (!text) continue;
+
+                    candidates.push({{
+                        control,
+                        target,
+                        text,
+                    }});
+                }}
+
+                const idx = {json.dumps(data.get("candidate_index"))};
+                const candidate = Number.isInteger(idx) && idx >= 0 && idx < candidates.length
+                    ? candidates[idx]
+                    : candidates.find((x) => x.text === {json.dumps(data.get("candidate_text", ""))});
+
+                if (!candidate) {{
+                    return JSON.stringify({{
+                        success: false,
+                        reason: "verification_candidate_not_found",
+                        candidate_text: {json.dumps(data.get("candidate_text", ""))},
+                        marker_text: {json.dumps(data.get("marker_text", ""))},
+                        before_selected: {json.dumps(data.get("before_selected"))},
+                        after_selected: null,
+                    }});
+                }}
+
+                const beforeSelected = {json.dumps(data.get("before_selected"))};
+                const afterSelected = isSelected(candidate.target) || isSelected(candidate.control);
+                const changed = beforeSelected !== afterSelected;
+
+                return JSON.stringify({{
+                    success: changed && afterSelected,
+                    reason: changed && afterSelected
+                        ? "clicked_first_visible_unselected_option_in_required_section"
+                        : "selection_state_did_not_change_after_click",
+                    candidate_text: {json.dumps(data.get("candidate_text", ""))},
+                    marker_text: {json.dumps(data.get("marker_text", ""))},
+                    before_selected: beforeSelected,
+                    after_selected: afterSelected,
+                }});
+            }} catch (e) {{
+                return JSON.stringify({{
+                    success: false,
+                    reason: "verify_exception:" + String(e),
+                    candidate_text: {json.dumps(data.get("candidate_text", ""))},
+                    marker_text: {json.dumps(data.get("marker_text", ""))},
+                    before_selected: {json.dumps(data.get("before_selected"))},
+                    after_selected: null,
+                }});
+            }}
+        }})();
+        """
+
+        verify_raw = await tab.evaluate(verify_script)
+        verify_raw = unwrap_js_value(verify_raw)
+
+        if isinstance(verify_raw, str) and verify_raw:
+            try:
+                verified = json.loads(verify_raw)
+            except Exception:
+                verified = {
+                    "success": False,
+                    "reason": "invalid_json_from_verify_script",
+                    "candidate_text": data.get("candidate_text", ""),
+                    "marker_text": data.get("marker_text", ""),
+                    "before_selected": data.get("before_selected"),
+                    "after_selected": None,
+                }
+        else:
+            verified = {
+                "success": False,
+                "reason": "empty_verify_script_result",
+                "candidate_text": data.get("candidate_text", ""),
+                "marker_text": data.get("marker_text", ""),
+                "before_selected": data.get("before_selected"),
+                "after_selected": None,
+            }
+
+        verified["attempt"] = attempt
+        last_result = verified
+
+        if verified.get("success") is True:
+            return verified
+
+    return last_result
+
+
 async def close_open_item_modal(tab, title: str, retries: int = 10) -> bool:
     title_json = json.dumps(title)
 
@@ -481,9 +1123,30 @@ async def main():
 
                 await browser.wait(0.8)
 
+                selection = await select_first_required_modal_option(tab, title)
+                if selection.get("success"):
+                    log(
+                        "  Selected modal option: "
+                        f"{selection.get('candidate_text', '[no text]')} "
+                        f"(reason={selection.get('reason')}, "
+                        f"state={selection.get('before_selected')}->{selection.get('after_selected')})"
+                    )
+                else:
+                    log(
+                        "  Failed to select modal option: "
+                        f"{title} "
+                        f"(reason={selection.get('reason')}, "
+                        f"candidate={selection.get('candidate_text', '')!r}, "
+                        f"marker={selection.get('marker_text', '')!r}, "
+                        f"state={selection.get('before_selected')}->{selection.get('after_selected')}, "
+                        f"attempt={selection.get('attempt')})"
+                    )
+
+                await browser.wait(0.4)
+
                 closed = await close_open_item_modal(tab, title)
                 if closed:
-                    log(f"  Opened and closed: {title}")
+                    log(f"  Closed: {title}")
                 else:
                     log(f"  Opened but could not close: {title}")
                     break
