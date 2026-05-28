@@ -24,7 +24,7 @@ Results are written incrementally to both `doordash_modifier_rows.csv` and `door
 | `scraper.py` | Main scraper |
 | `python.py` | Compatibility wrapper for the old entry point |
 | `login.py` | Opens the DoorDash login page and keeps the browser alive for manual login |
-| `cookies.py` | Tries to reuse a saved session; falls back to interactive login if expired |
+| `cookies.py` | Tries to reuse a saved session; falls back to interactive login if expired, then exits |
 | `requirements.txt` | Python dependencies |
 
 ---
@@ -110,6 +110,12 @@ python login.py --help
 | `raw_text` | Raw text scraped from the element |
 
 Generated outputs, saved browser profiles, virtual environments, and local HTML captures are intentionally ignored by Git.
+
+---
+
+## Limitations
+
+The scraper captures the modifier state DoorDash renders after opening an item and selecting one required option when needed. It does not exhaustively explore every conditional option tree that may appear after choosing every possible size or customization.
 
 ---
 

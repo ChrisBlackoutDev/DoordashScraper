@@ -377,6 +377,8 @@ async def get_main_category_buttons(tab) -> list[str]:
                 .replace(/\u00a0/g, " ")
                 .trim();
 
+        const normalizeLower = (s) => normalize(s).toLowerCase();
+
         const skip = new Set([
             "featured items",
             "reviews",
@@ -387,6 +389,9 @@ async def get_main_category_buttons(tab) -> list[str]:
             "delivery",
             "pickup",
             "group order",
+            "enter address",
+            "sign in",
+            "sign up",
             "open menu",
             "dashpass info",
             "previous button of carousel",
@@ -396,25 +401,48 @@ async def get_main_category_buttons(tab) -> list[str]:
             "add item to cart"
         ]);
 
-        const buttons = [...document.querySelectorAll("button[aria-label]")];
+        const gridSelector = '[data-testid="VirtualGridContainer"]';
         const out = [];
         const seen = new Set();
 
-        for (const btn of buttons) {
-            const aria = normalize(btn.getAttribute("aria-label"));
-            const text = normalize(btn.innerText || btn.textContent);
+        const findSectionForHeading = (heading) => {
+            let best = null;
+            let node = heading.parentElement;
 
-            if (!aria) continue;
+            while (node && node !== document.body) {
+                const gridCount = node.querySelectorAll(gridSelector).length;
 
-            const ariaLower = aria.toLowerCase();
-            const textLower = text.toLowerCase();
+                if (gridCount > 0) {
+                    const h2Count = node.querySelectorAll("h2").length;
+                    const rect = node.getBoundingClientRect();
+                    const height = Math.max(rect.height || 0, node.scrollHeight || 0);
+                    const score =
+                        (gridCount === 1 ? 0 : 1000000 + gridCount * 10000) +
+                        h2Count * 1000 +
+                        height;
 
-            if (!text || ariaLower !== textLower) continue;
-            if (skip.has(ariaLower)) continue;
-            if (seen.has(ariaLower)) continue;
+                    if (!best || score < best.score) {
+                        best = { node, score, gridCount };
+                    }
+                }
 
-            seen.add(ariaLower);
-            out.push(aria);
+                node = node.parentElement;
+            }
+
+            return best && best.gridCount === 1 ? best.node : null;
+        };
+
+        for (const heading of document.querySelectorAll("h2")) {
+            const label = normalize(heading.innerText || heading.textContent);
+            const lower = normalizeLower(label);
+
+            if (!label) continue;
+            if (skip.has(lower)) continue;
+            if (seen.has(lower)) continue;
+            if (!findSectionForHeading(heading)) continue;
+
+            seen.add(lower);
+            out.push(label);
         }
 
         return out;
@@ -441,6 +469,49 @@ async def click_category_by_label(tab, label: str) -> bool:
                     .toLowerCase();
 
             const wanted = normalize(target);
+            const gridSelector = '[data-testid="VirtualGridContainer"]';
+
+            const findSectionForHeading = (heading) => {{
+                let best = null;
+                let node = heading.parentElement;
+
+                while (node && node !== document.body) {{
+                    const gridCount = node.querySelectorAll(gridSelector).length;
+
+                    if (gridCount > 0) {{
+                        const h2Count = node.querySelectorAll("h2").length;
+                        const rect = node.getBoundingClientRect();
+                        const height = Math.max(rect.height || 0, node.scrollHeight || 0);
+                        const score =
+                            (gridCount === 1 ? 0 : 1000000 + gridCount * 10000) +
+                            h2Count * 1000 +
+                            height;
+
+                        if (!best || score < best.score) {{
+                            best = {{ node, score, gridCount }};
+                        }}
+                    }}
+
+                    node = node.parentElement;
+                }}
+
+                return best && best.gridCount === 1 ? best.node : null;
+            }};
+
+            const headings = [...document.querySelectorAll("h2")];
+            const heading = headings.find((h) => normalize(h.innerText || h.textContent) === wanted);
+
+            if (heading) {{
+                const section = findSectionForHeading(heading);
+                if (section) {{
+                    const top = Math.max(
+                        0,
+                        window.scrollY + section.getBoundingClientRect().top - 100
+                    );
+                    window.scrollTo({{ top, left: 0, behavior: "auto" }});
+                    return true;
+                }}
+            }}
 
             const buttons = [...document.querySelectorAll("button[aria-label]")];
             const btn = buttons.find((b) => {{
@@ -499,62 +570,135 @@ async def reset_menu_scroll_to_top(tab) -> None:
     await browser_wait(tab, 0.5)
 
 
-async def collect_items_in_current_category(tab, max_rounds: int = 30) -> list[dict]:
+async def collect_items_in_current_category(
+    tab,
+    category: str | None = None,
+    max_rounds: int = 30,
+) -> list[dict]:
+    category_json = json.dumps(category)
     items_by_title = {}
     last_count = -1
     stable_rounds = 0
 
     for _ in range(max_rounds):
-        script = r"""
-        (() => {
+        script = f"""
+        (() => {{
             const normalize = (s) =>
                 (s || "")
-                    .replace(/\s+/g, " ")
-                    .replace(/\u00a0/g, " ")
+                    .replace(/\\s+/g, " ")
+                    .replace(/\\u00a0/g, " ")
                     .trim();
 
-            const items = [...document.querySelectorAll('[data-testid="MenuItem"]')].map(node => {
+            const normalizeLower = (s) => normalize(s).toLowerCase();
+            const categoryLabel = {category_json};
+            const gridSelector = '[data-testid="VirtualGridContainer"]';
+            const itemSelector = '[data-testid="MenuItem"]';
+
+            const findSectionForHeading = (heading) => {{
+                let best = null;
+                let node = heading.parentElement;
+
+                while (node && node !== document.body) {{
+                    const gridCount = node.querySelectorAll(gridSelector).length;
+
+                    if (gridCount > 0) {{
+                        const h2Count = node.querySelectorAll("h2").length;
+                        const rect = node.getBoundingClientRect();
+                        const height = Math.max(rect.height || 0, node.scrollHeight || 0);
+                        const score =
+                            (gridCount === 1 ? 0 : 1000000 + gridCount * 10000) +
+                            h2Count * 1000 +
+                            height;
+
+                        if (!best || score < best.score) {{
+                            best = {{ node, score, gridCount }};
+                        }}
+                    }}
+
+                    node = node.parentElement;
+                }}
+
+                return best && best.gridCount === 1 ? best.node : null;
+            }};
+
+            const findCategorySection = (label) => {{
+                if (!label) return null;
+                const wanted = normalizeLower(label);
+                const headings = [...document.querySelectorAll("h2")].filter(
+                    (h) => normalizeLower(h.innerText || h.textContent) === wanted
+                );
+
+                for (const heading of headings) {{
+                    const section = findSectionForHeading(heading);
+                    if (section) return {{ heading, section }};
+                }}
+
+                return null;
+            }};
+
+            const sectionInfo = findCategorySection(categoryLabel);
+            const root = sectionInfo ? sectionInfo.section : document;
+
+            const items = [...root.querySelectorAll(itemSelector)].map(node => {{
                 const titleNode = node.querySelector('h3[data-telemetry-id="storeMenuItem.title"]');
                 const title = normalize(titleNode ? titleNode.textContent : "");
-                return { title };
-            }).filter(x => x.title);
-
-            let best = null;
-
-            for (const el of document.querySelectorAll("*")) {
-                const style = getComputedStyle(el);
-                const overflowY = style.overflowY;
-                const isScrollable = overflowY === "auto" || overflowY === "scroll";
-                const hasRoom = el.scrollHeight > el.clientHeight + 50;
-                if (!isScrollable || !hasRoom) continue;
-
-                const itemCount = el.querySelectorAll('[data-testid="MenuItem"]').length;
-                if (itemCount === 0) continue;
-
-                if (!best || itemCount > best.itemCount || (itemCount === best.itemCount && el.clientHeight > best.el.clientHeight)) {
-                    best = { el, itemCount };
-                }
-            }
+                return {{ title }};
+            }}).filter(x => x.title);
 
             let atEnd = true;
+            let reason = sectionInfo ? "category_section" : "fallback_scroller";
 
-            if (best) {
-                const scroller = best.el;
-                const before = scroller.scrollTop;
-                const step = Math.max(500, Math.floor(scroller.clientHeight * 0.9));
-                scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight);
+            if (sectionInfo) {{
+                const rect = sectionInfo.section.getBoundingClientRect();
+                const sectionTop = Math.max(0, window.scrollY + rect.top - 100);
+                const sectionBottom = Math.max(sectionTop, window.scrollY + rect.bottom);
+                const viewportBottom = window.scrollY + window.innerHeight;
+                const step = Math.max(420, Math.floor(window.innerHeight * 0.75));
+                const maxTop = Math.max(sectionTop, sectionBottom - window.innerHeight + 120);
+                const nextTop = Math.min(maxTop, window.scrollY + step);
 
-                atEnd = (
-                    scroller.scrollTop === before ||
-                    scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 5
-                );
-            }
+                atEnd = viewportBottom >= sectionBottom - 80 || nextTop <= window.scrollY + 4;
 
-            return JSON.stringify({
+                if (!atEnd) {{
+                    window.scrollTo({{ top: nextTop, left: 0, behavior: "auto" }});
+                }}
+            }} else {{
+                let best = null;
+
+                for (const el of document.querySelectorAll("*")) {{
+                    const style = getComputedStyle(el);
+                    const overflowY = style.overflowY;
+                    const isScrollable = overflowY === "auto" || overflowY === "scroll";
+                    const hasRoom = el.scrollHeight > el.clientHeight + 50;
+                    if (!isScrollable || !hasRoom) continue;
+
+                    const itemCount = el.querySelectorAll(itemSelector).length;
+                    if (itemCount === 0) continue;
+
+                    if (!best || itemCount > best.itemCount || (itemCount === best.itemCount && el.clientHeight > best.el.clientHeight)) {{
+                        best = {{ el, itemCount }};
+                    }}
+                }}
+
+                if (best) {{
+                    const scroller = best.el;
+                    const before = scroller.scrollTop;
+                    const step = Math.max(500, Math.floor(scroller.clientHeight * 0.9));
+                    scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight);
+
+                    atEnd = (
+                        scroller.scrollTop === before ||
+                        scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 5
+                    );
+                }}
+            }}
+
+            return JSON.stringify({{
                 items,
-                at_end: atEnd
-            });
-        })();
+                at_end: atEnd,
+                reason,
+            }});
+        }})();
         """
 
         raw = await tab.evaluate(script)
@@ -586,7 +730,7 @@ async def collect_items_in_current_category(tab, max_rounds: int = 30) -> list[d
 
         last_count = count
 
-        if at_end or stable_rounds >= 2:
+        if at_end or (category is None and stable_rounds >= 2):
             break
 
         await browser_wait(tab, 0.8)
@@ -594,8 +738,18 @@ async def collect_items_in_current_category(tab, max_rounds: int = 30) -> list[d
     return list(items_by_title.values())
 
 
-async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
+async def open_item_by_title(
+    tab,
+    title: str,
+    category: str | None = None,
+    retries: int = 30,
+) -> bool:
     title_json = json.dumps(title)
+    category_json = json.dumps(category)
+
+    if category:
+        await click_category_by_label(tab, category)
+        await browser_wait(tab, 0.4)
 
     for _ in range(retries):
         script = f"""
@@ -609,7 +763,54 @@ async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
                         .toLowerCase();
 
                 const wanted = normalize({title_json});
-                const items = [...document.querySelectorAll('[data-testid="MenuItem"]')];
+                const categoryLabel = {category_json};
+                const gridSelector = '[data-testid="VirtualGridContainer"]';
+                const itemSelector = '[data-testid="MenuItem"]';
+
+                const findSectionForHeading = (heading) => {{
+                    let best = null;
+                    let node = heading.parentElement;
+
+                    while (node && node !== document.body) {{
+                        const gridCount = node.querySelectorAll(gridSelector).length;
+
+                        if (gridCount > 0) {{
+                            const h2Count = node.querySelectorAll("h2").length;
+                            const rect = node.getBoundingClientRect();
+                            const height = Math.max(rect.height || 0, node.scrollHeight || 0);
+                            const score =
+                                (gridCount === 1 ? 0 : 1000000 + gridCount * 10000) +
+                                h2Count * 1000 +
+                                height;
+
+                            if (!best || score < best.score) {{
+                                best = {{ node, score, gridCount }};
+                            }}
+                        }}
+
+                        node = node.parentElement;
+                    }}
+
+                    return best && best.gridCount === 1 ? best.node : null;
+                }};
+
+                const findCategorySection = (label) => {{
+                    if (!label) return null;
+                    const headings = [...document.querySelectorAll("h2")].filter(
+                        (h) => normalize(h.innerText || h.textContent) === normalize(label)
+                    );
+
+                    for (const heading of headings) {{
+                        const section = findSectionForHeading(heading);
+                        if (section) return {{ heading, section }};
+                    }}
+
+                    return null;
+                }};
+
+                const sectionInfo = findCategorySection(categoryLabel);
+                const root = sectionInfo ? sectionInfo.section : document;
+                const items = [...root.querySelectorAll(itemSelector)];
 
                 const item = items.find(node => {{
                     const titleNode = node.querySelector('h3[data-telemetry-id="storeMenuItem.title"]');
@@ -618,8 +819,33 @@ async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
                 }});
 
                 if (!item) {{
-                    return JSON.stringify({{ clicked: false, opened: false, reason: "item_not_found" }});
+                    let atEnd = true;
+
+                    if (sectionInfo) {{
+                        const rect = sectionInfo.section.getBoundingClientRect();
+                        const sectionTop = Math.max(0, window.scrollY + rect.top - 100);
+                        const sectionBottom = Math.max(sectionTop, window.scrollY + rect.bottom);
+                        const viewportBottom = window.scrollY + window.innerHeight;
+                        const step = Math.max(420, Math.floor(window.innerHeight * 0.75));
+                        const maxTop = Math.max(sectionTop, sectionBottom - window.innerHeight + 120);
+                        const nextTop = Math.min(maxTop, window.scrollY + step);
+
+                        atEnd = viewportBottom >= sectionBottom - 80 || nextTop <= window.scrollY + 4;
+
+                        if (!atEnd) {{
+                            window.scrollTo({{ top: nextTop, left: 0, behavior: "auto" }});
+                        }}
+                    }}
+
+                    return JSON.stringify({{
+                        clicked: false,
+                        opened: false,
+                        at_end: atEnd,
+                        reason: sectionInfo ? "item_not_rendered_in_category_section" : "item_not_found",
+                    }});
                 }}
+
+                item.scrollIntoView({{ block: "center", inline: "nearest" }});
 
                 // Prefer the large clickable surface inside the item card:
                 // an element with aria-label describing the item, but not the quick-add button.
@@ -647,12 +873,14 @@ async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
                 return JSON.stringify({{
                     clicked: true,
                     opened,
+                    at_end: false,
                     reason: opened ? "opened" : "clicked_but_no_modal"
                 }});
             }} catch (e) {{
                 return JSON.stringify({{
                     clicked: false,
                     opened: false,
+                    at_end: false,
                     reason: "exception:" + String(e)
                 }});
             }}
@@ -672,6 +900,9 @@ async def open_item_by_title(tab, title: str, retries: int = 3) -> bool:
 
         if data.get("opened") is True:
             return True
+
+        if data.get("at_end") is True and data.get("reason") != "clicked_but_no_modal":
+            break
 
         await browser_wait(tab, 0.7)
 
@@ -1347,6 +1578,9 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                 (el && (el.innerText || el.textContent || el.getAttribute?.("aria-label"))) || ""
             );
 
+            const productName = {title_json};
+            const productLower = normalizeLower(productName);
+
             const isVisible = (el) => {{
                 if (!el || !(el instanceof Element)) return false;
                 if (el.hidden) return false;
@@ -1367,6 +1601,22 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
             const getOptionPrice = (text) => {{
                 const match = normalize(text).match(/\\+?\\$\\d+(?:\\.\\d{{2}})?(?:\\s+each\\s+after\\s+\\d+)?/i);
                 return match ? match[0] : "";
+            }};
+
+            const isCartActionText = (lowerText) => {{
+                const text = lowerText || "";
+                return (
+                    text.includes("add to cart") ||
+                    text.includes("view cart") ||
+                    text.includes("checkout") ||
+                    text.includes("subtotal") ||
+                    /^\\d+ items? in cart$/.test(text)
+                );
+            }};
+
+            const isCartOrActionRow = (optionName, lines) => {{
+                if (isCartActionText(normalizeLower(optionName))) return true;
+                return (lines || []).map(normalizeLower).some(isCartActionText);
             }};
 
             const findModalRoot = () => {{
@@ -1437,7 +1687,6 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
 
                 const name = getText(h3);
                 if (!name) continue;
-                if (normalizeLower(name) === "size") continue;
 
                 const headerContainer =
                     h3.closest('[class*="accordion-item-header-content"]') ||
@@ -1462,6 +1711,20 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                 if (relation & Node.DOCUMENT_POSITION_PRECEDING) return 1;
                 return 0;
             }});
+
+            const getSizeSection = () => {{
+                return headers.find((header) => normalizeLower(header.name) === "size") || null;
+            }};
+
+            const looksLikeProductSizeOption = (optionName, lines, controlType) => {{
+                if (controlType !== "radio" || !productLower) return false;
+
+                const candidates = [optionName, ...(lines || [])].map(normalizeLower);
+                return candidates.some((candidate) => (
+                    candidate === productLower ||
+                    candidate.startsWith(productLower + " ")
+                ));
+            }};
 
             const getNearestSection = (rowEl, controlType) => {{
                 let chosen = null;
@@ -1493,6 +1756,7 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                     if (lower.startsWith("select ")) return false;
                     if (lower === "includes customization") return false;
                     if (lower === "your recommended options") return false;
+                    if (isCartActionText(lower)) return false;
                     if (/^#\\d+/.test(line)) return false;
                     if (/^ordered recently/i.test(line)) return false;
                     if (/^\\+?\\$\\d/.test(line)) return false;
@@ -1507,13 +1771,20 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
             const addRow = (rowEl, controlType, quantity = "") => {{
                 if (!rowEl || !isVisible(rowEl)) return;
 
-                const section = getNearestSection(rowEl, controlType);
+                let section = getNearestSection(rowEl, controlType);
                 const lines = getLines(rowEl);
                 if (!lines.length) return;
 
-                const optionLines = cleanOptionLines(lines, section);
-                const optionName = optionLines[0] || lines[0] || "";
+                let optionLines = cleanOptionLines(lines, section);
+                let optionName = optionLines[0] || lines[0] || "";
                 if (!optionName) return;
+                if (isCartOrActionRow(optionName, lines)) return;
+
+                if (looksLikeProductSizeOption(optionName, lines, controlType)) {{
+                    section = getSizeSection() || section;
+                    optionLines = cleanOptionLines(lines, section);
+                    optionName = optionLines[0] || optionName;
+                }}
 
                 const price = getOptionPrice(lines.join(" "));
                 const detailLines = lines.filter((line) => (
@@ -1530,6 +1801,7 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                             lower !== "optional" &&
                             lower !== "(required)" &&
                             lower !== "required" &&
+                            !isCartActionText(lower) &&
                             !lower.startsWith("select ") &&
                             lower !== "•"
                         );
@@ -1658,6 +1930,23 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
             }
         )
 
+    section_order: dict[tuple[str, str], int] = {}
+    for index, row in enumerate(clean_rows):
+        key = (row["section_name"], row["section_meta"])
+        if key not in section_order:
+            section_order[key] = len(section_order)
+        row["_row_index"] = index
+
+    clean_rows.sort(
+        key=lambda row: (
+            section_order[(row["section_name"], row["section_meta"])],
+            row["_row_index"],
+        )
+    )
+
+    for row in clean_rows:
+        row.pop("_row_index", None)
+
     return clean_rows
 
 
@@ -1725,9 +2014,6 @@ async def main():
 
     try:
         log_section("DoorDash Modifier Extraction", accent_color="cyan")
-        initialize_output_csv()
-        initialize_output_db()
-        log("Initialized output targets.", level="success")
         log(f"CSV output    {accent(OUTPUT_CSV, 'white')}", level="path", indent=2)
         log(f"SQLite output {accent(OUTPUT_DB, 'white')}", level="path", indent=2)
         log(f"Chrome binary {accent(CHROME_PATH, 'white')}", level="path", indent=2)
@@ -1757,6 +2043,10 @@ async def main():
             log("No categories detected.", level="error")
             return
 
+        initialize_output_csv()
+        initialize_output_db()
+        log("Initialized output targets.", level="success")
+
         for category_index, category in enumerate(categories, start=1):
             log("")
             log_section(f"Category {category_index}/{len(categories)}", accent_color="magenta")
@@ -1768,9 +2058,8 @@ async def main():
 
             stats["categories_opened"] += 1
             await browser.wait(1.2)
-            await reset_menu_scroll_to_top(tab)
 
-            items = await collect_items_in_current_category(tab)
+            items = await collect_items_in_current_category(tab, category)
             all_titles = [item["title"] for item in items if item.get("title")]
             stats["items_seen"] += len(all_titles)
             titles = all_titles[:MAX_ITEMS_PER_CATEGORY] if MAX_ITEMS_PER_CATEGORY else all_titles
@@ -1793,7 +2082,7 @@ async def main():
                     level="item",
                     indent=2,
                 )
-                opened = await open_item_by_title(tab, title)
+                opened = await open_item_by_title(tab, title, category)
 
                 if not opened:
                     stats["items_failed"] += 1

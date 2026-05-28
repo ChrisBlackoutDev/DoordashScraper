@@ -142,12 +142,14 @@ async def main():
             await interactive_manual_login(browser)
             log("Done.")
 
-        while True:
-            await asyncio.sleep(60)
+        log("Session is ready. Exiting so the scraper can reuse the profile.")
+        await browser.wait(2.0)
 
     except Exception as e:
         log(f"Error: {e}")
         raise
+    finally:
+        browser.stop()
 
 
 if __name__ == "__main__":
