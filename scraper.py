@@ -1,14 +1,22 @@
 from pathlib import Path
+import argparse
 import os
+import sys
 import json
 import asyncio
 import csv
+import sqlite3
+import time
 import nodriver as uc
 
-TARGET_URL = "https://www.doordash.com/store/starbucks-hanover-24674958/19506747/?event_type=autocomplete&pickup=false"
-PROFILE_DIR = Path("doordash_profile")
+DEFAULT_TARGET_URL = "https://www.doordash.com/store/starbucks-hanover-24674958/19506747/?event_type=autocomplete&pickup=false"
+TARGET_URL = os.environ.get("DOORDASH_TARGET_URL", DEFAULT_TARGET_URL)
+PROFILE_DIR = Path(os.environ.get("DOORDASH_PROFILE_DIR", "doordash_profile"))
 CHROME_PATH = os.environ.get("CHROME_PATH", "/usr/bin/google-chrome")
-OUTPUT_CSV = Path("doordash_modifier_rows.csv")
+OUTPUT_CSV = Path(os.environ.get("DOORDASH_OUTPUT_CSV", "doordash_modifier_rows.csv"))
+OUTPUT_DB = Path(os.environ.get("DOORDASH_OUTPUT_DB", "doordash_modifier_rows.sqlite3"))
+MAX_CATEGORIES: int | None = None
+MAX_ITEMS_PER_CATEGORY: int | None = None
 CSV_FIELDS = [
     "category",
     "product_name",
@@ -18,14 +26,152 @@ CSV_FIELDS = [
     "option_price",
     "option_details",
     "control_type",
-    "selected",
     "quantity",
     "raw_text",
 ]
 
 
-def log(msg: str) -> None:
-    print(msg, flush=True)
+def optional_positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+
+    return parsed
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Scrape DoorDash menu modifier rows.")
+    parser.add_argument(
+        "--target-url",
+        default=TARGET_URL,
+        help="DoorDash store URL to scrape. Defaults to DOORDASH_TARGET_URL or the sample Starbucks URL.",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        default=str(PROFILE_DIR),
+        help="Chrome user-data directory. Defaults to DOORDASH_PROFILE_DIR or doordash_profile.",
+    )
+    parser.add_argument(
+        "--chrome-path",
+        default=CHROME_PATH,
+        help="Chrome executable path. Defaults to CHROME_PATH or /usr/bin/google-chrome.",
+    )
+    parser.add_argument(
+        "--output-csv",
+        default=str(OUTPUT_CSV),
+        help="CSV output path. Defaults to DOORDASH_OUTPUT_CSV or doordash_modifier_rows.csv.",
+    )
+    parser.add_argument(
+        "--output-db",
+        default=str(OUTPUT_DB),
+        help="SQLite output path. Defaults to DOORDASH_OUTPUT_DB or doordash_modifier_rows.sqlite3.",
+    )
+    parser.add_argument(
+        "--max-categories",
+        type=optional_positive_int,
+        default=None,
+        help="Limit the number of categories processed. Useful for smoke tests.",
+    )
+    parser.add_argument(
+        "--max-items-per-category",
+        type=optional_positive_int,
+        default=None,
+        help="Limit the number of items processed in each category. Useful for smoke tests.",
+    )
+    return parser.parse_args(argv)
+
+
+def configure_from_args(args: argparse.Namespace) -> None:
+    global TARGET_URL, PROFILE_DIR, CHROME_PATH, OUTPUT_CSV, OUTPUT_DB
+    global MAX_CATEGORIES, MAX_ITEMS_PER_CATEGORY
+
+    TARGET_URL = args.target_url
+    PROFILE_DIR = Path(args.profile_dir)
+    CHROME_PATH = args.chrome_path
+    OUTPUT_CSV = Path(args.output_csv)
+    OUTPUT_DB = Path(args.output_db)
+    MAX_CATEGORIES = args.max_categories
+    MAX_ITEMS_PER_CATEGORY = args.max_items_per_category
+
+
+ANSI_ENABLED = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+FG = {
+    "slate": "\033[38;5;245m",
+    "white": "\033[97m",
+    "blue": "\033[38;5;39m",
+    "cyan": "\033[38;5;45m",
+    "green": "\033[38;5;42m",
+    "yellow": "\033[38;5;220m",
+    "orange": "\033[38;5;214m",
+    "red": "\033[38;5;203m",
+    "magenta": "\033[38;5;177m",
+}
+LEVEL_STYLES = {
+    "info": ("INFO", "blue"),
+    "step": ("STEP", "magenta"),
+    "data": ("DATA", "cyan"),
+    "path": ("PATH", "slate"),
+    "success": ("OK", "green"),
+    "warn": ("WARN", "yellow"),
+    "error": ("ERROR", "red"),
+    "item": ("ITEM", "orange"),
+}
+
+
+def paint(text: object, *codes: str) -> str:
+    rendered = str(text)
+    if not ANSI_ENABLED or not codes:
+        return rendered
+    return f"{''.join(codes)}{rendered}{RESET}"
+
+
+def accent(text: object, color: str = "white") -> str:
+    return paint(text, BOLD, FG[color])
+
+
+def timestamp() -> str:
+    return paint(time.strftime("%H:%M:%S"), DIM, FG["slate"])
+
+
+def log(msg: str = "", *, level: str = "info", indent: int = 0) -> None:
+    if msg == "":
+        print("", flush=True)
+        return
+
+    label, color = LEVEL_STYLES.get(level, LEVEL_STYLES["info"])
+    prefix = paint(f"{label:<7}", BOLD, FG[color])
+    padding = " " * indent
+    print(f"{timestamp()} {padding}{prefix} {msg}", flush=True)
+
+
+def log_section(title: str, *, accent_color: str = "cyan") -> None:
+    bar = paint("=" * 18, DIM, FG["slate"])
+    print(f"{timestamp()} {bar} {paint(title.upper(), BOLD, FG[accent_color])} {bar}", flush=True)
+
+
+def format_state_transition(before, after) -> str:
+    before_text = paint(str(before), FG["yellow"] if before else FG["slate"])
+    after_text = paint(str(after), FG["green"] if after else FG["red"])
+    return f"{before_text} -> {after_text}"
+
+
+def format_duration(seconds: float) -> str:
+    total_seconds = int(seconds)
+    minutes, seconds = divmod(total_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+
+    if hours:
+        return f"{hours}h {minutes}m {seconds}s"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
 
 
 def unwrap_js_value(value):
@@ -46,28 +192,98 @@ def unwrap_js_list(values):
     return [unwrap_js_value(v) for v in values]
 
 
-def initialize_output_csv(path: Path = OUTPUT_CSV) -> None:
+def initialize_output_csv(path: Path | None = None) -> None:
+    path = path or OUTPUT_CSV
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
 
 
-def append_modifier_rows(rows: list[dict], path: Path = OUTPUT_CSV) -> None:
+def append_modifier_rows(rows: list[dict], path: Path | None = None) -> None:
     if not rows:
         return
 
+    path = path or OUTPUT_CSV
     with path.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         for row in rows:
             writer.writerow({field: row.get(field, "") for field in CSV_FIELDS})
 
 
-def log_modifier_rows(rows: list[dict], title: str) -> None:
+def initialize_output_db(path: Path | None = None) -> None:
+    path = path or OUTPUT_DB
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE IF EXISTS modifier_rows")
+        conn.execute(
+            """
+            CREATE TABLE modifier_rows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                product_name TEXT NOT NULL,
+                section_name TEXT,
+                section_meta TEXT,
+                option_name TEXT,
+                option_price TEXT,
+                option_details TEXT,
+                control_type TEXT,
+                quantity TEXT,
+                raw_text TEXT
+            )
+            """
+        )
+        conn.commit()
+
+
+def append_modifier_rows_to_db(rows: list[dict], path: Path | None = None) -> None:
     if not rows:
-        log(f"  No modifier rows extracted for: {title}")
         return
 
-    log(f"  Extracted {len(rows)} modifier rows for: {title}")
+    path = path or OUTPUT_DB
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO modifier_rows (
+                category,
+                product_name,
+                section_name,
+                section_meta,
+                option_name,
+                option_price,
+                option_details,
+                control_type,
+                quantity,
+                raw_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    row.get("category", ""),
+                    row.get("product_name", ""),
+                    row.get("section_name", ""),
+                    row.get("section_meta", ""),
+                    row.get("option_name", ""),
+                    row.get("option_price", ""),
+                    row.get("option_details", ""),
+                    row.get("control_type", ""),
+                    row.get("quantity", ""),
+                    row.get("raw_text", ""),
+                )
+                for row in rows
+            ],
+        )
+        conn.commit()
+
+
+def log_modifier_rows(rows: list[dict], title: str) -> None:
+    if not rows:
+        log(f"No modifier rows extracted for {accent(title, 'orange')}.", level="warn", indent=4)
+        return
+
+    log(
+        f"Captured {accent(len(rows), 'cyan')} modifier rows for {accent(title, 'orange')}.",
+        level="data",
+        indent=4,
+    )
     current_section = None
 
     for row in rows:
@@ -76,20 +292,30 @@ def log_modifier_rows(rows: list[dict], title: str) -> None:
 
         if section_name != current_section:
             suffix = f" ({section_meta})" if section_meta else ""
-            log(f"    Section: {section_name}{suffix}")
+            log(
+                f"{accent(section_name, 'blue')}{paint(suffix, DIM, FG['slate'])}",
+                level="step",
+                indent=6,
+            )
             current_section = section_name
 
         price = row.get("option_price", "") or "-"
         details = row.get("option_details", "")
         quantity = row.get("quantity", "")
-        selected = row.get("selected", "")
-        extra_bits = [f"price={price}", f"type={row.get('control_type', '') or '-'}", f"selected={selected}"]
+        extra_bits = [
+            f"{paint('price', DIM, FG['slate'])}={accent(price, 'green')}",
+            f"{paint('type', DIM, FG['slate'])}={accent(row.get('control_type', '') or '-', 'white')}",
+        ]
         if quantity not in ("", None):
-            extra_bits.append(f"qty={quantity}")
+            extra_bits.append(f"{paint('qty', DIM, FG['slate'])}={accent(quantity, 'yellow')}")
         if details:
-            extra_bits.append(f"details={details}")
+            extra_bits.append(f"{paint('details', DIM, FG['slate'])}={details}")
 
-        log(f"      - {row.get('option_name', '[no option name]')} | " + " | ".join(extra_bits))
+        log(
+            f"{accent(row.get('option_name', '[no option name]'), 'white')} | " + " | ".join(extra_bits),
+            level="info",
+            indent=8,
+        )
 
 
 async def browser_wait(tab, seconds: float):
@@ -1278,7 +1504,7 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
             const rows = [];
             const seen = new Set();
 
-            const addRow = (rowEl, controlType, selected = false, quantity = "") => {{
+            const addRow = (rowEl, controlType, quantity = "") => {{
                 if (!rowEl || !isVisible(rowEl)) return;
 
                 const section = getNearestSection(rowEl, controlType);
@@ -1328,7 +1554,6 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                     option_price: price,
                     option_details: optionDetails,
                     control_type: controlType,
-                    selected: Boolean(selected),
                     quantity: quantity === null || quantity === undefined ? "" : String(quantity),
                     raw_text: lines.join(" | "),
                 }});
@@ -1346,7 +1571,7 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                 const type = normalizeLower(control.getAttribute("type") || control.getAttribute("role") || "input");
                 if (type !== "radio" && type !== "checkbox") continue;
 
-                addRow(label, type, !!control.checked);
+                addRow(label, type);
             }}
 
             for (const numberInput of modal.querySelectorAll('input[type="number"]')) {{
@@ -1364,8 +1589,7 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                 if (!row || row === modal) continue;
 
                 const quantity = normalize(numberInput.value || "");
-                const numericQuantity = Number(quantity || "0");
-                addRow(row, "stepper", numericQuantity > 0, quantity);
+                addRow(row, "stepper", quantity);
             }}
 
             return JSON.stringify({{
@@ -1403,7 +1627,12 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
         }
 
     if data.get("success") is not True:
-        log(f"  Modifier extraction failed: {title} (reason={data.get('reason')})")
+        log(
+            f"Modifier extraction failed for {accent(title, 'orange')} "
+            f"[reason={data.get('reason')}]",
+            level="warn",
+            indent=4,
+        )
         return []
 
     rows = data.get("rows", [])
@@ -1424,7 +1653,6 @@ async def extract_modifier_rows_from_open_modal(tab, title: str, category: str) 
                 "option_price": str(row.get("option_price", "") or ""),
                 "option_details": str(row.get("option_details", "") or ""),
                 "control_type": str(row.get("control_type", "") or ""),
-                "selected": str(row.get("selected", "")),
                 "quantity": str(row.get("quantity", "") or ""),
                 "raw_text": str(row.get("raw_text", "") or ""),
             }
@@ -1482,86 +1710,153 @@ async def close_open_item_modal(tab, title: str, retries: int = 10) -> bool:
 
 
 async def main():
+    run_started_at = time.perf_counter()
     browser = await start_browser()
+    stats = {
+        "categories_detected": 0,
+        "categories_opened": 0,
+        "items_seen": 0,
+        "items_opened": 0,
+        "items_failed": 0,
+        "items_closed": 0,
+        "selections_succeeded": 0,
+        "modifier_rows": 0,
+    }
 
     try:
+        log_section("DoorDash Modifier Extraction", accent_color="cyan")
         initialize_output_csv()
-        log(f"Writing modifier rows to: {OUTPUT_CSV}")
+        initialize_output_db()
+        log("Initialized output targets.", level="success")
+        log(f"CSV output    {accent(OUTPUT_CSV, 'white')}", level="path", indent=2)
+        log(f"SQLite output {accent(OUTPUT_DB, 'white')}", level="path", indent=2)
+        log(f"Chrome binary {accent(CHROME_PATH, 'white')}", level="path", indent=2)
+        log(f"Target URL    {accent(TARGET_URL, 'white')}", level="path", indent=2)
+        if MAX_CATEGORIES:
+            log(f"Category limit {accent(MAX_CATEGORIES, 'white')}", level="path", indent=2)
+        if MAX_ITEMS_PER_CATEGORY:
+            log(f"Item limit     {accent(MAX_ITEMS_PER_CATEGORY, 'white')} per category", level="path", indent=2)
 
         tab = await open_url(browser, TARGET_URL)
-        await browser.wait(2.0)
+        await browser.wait(5.0)
 
-        categories = await get_main_category_buttons(tab)
+        all_categories = await get_main_category_buttons(tab)
+        stats["categories_detected"] = len(all_categories)
+        categories = all_categories[:MAX_CATEGORIES] if MAX_CATEGORIES else all_categories
 
-        log("Filtered main categories:")
-        for category in categories:
-            log(f"  - {category}")
+        if len(categories) == len(all_categories):
+            discovery_title = f"Category Discovery ({len(all_categories)} found)"
+        else:
+            discovery_title = f"Category Discovery ({len(all_categories)} found, {len(categories)} queued)"
+
+        log_section(discovery_title, accent_color="blue")
+        for index, category in enumerate(all_categories, start=1):
+            log(f"{index:02d}. {accent(category, 'white')}", level="data", indent=2)
 
         if not categories:
-            log("No categories detected.")
+            log("No categories detected.", level="error")
             return
 
-        for category in categories:
+        for category_index, category in enumerate(categories, start=1):
             log("")
-            log(f"Category: {category}")
+            log_section(f"Category {category_index}/{len(categories)}", accent_color="magenta")
+            log(f"Opening {accent(category, 'white')}.", level="step")
 
             if not await click_category_by_label(tab, category):
-                log(f"Failed to open category: {category}")
+                log(f"Could not open category {accent(category, 'white')}.", level="error")
                 continue
 
+            stats["categories_opened"] += 1
             await browser.wait(1.2)
             await reset_menu_scroll_to_top(tab)
 
             items = await collect_items_in_current_category(tab)
-            titles = [item["title"] for item in items if item.get("title")]
+            all_titles = [item["title"] for item in items if item.get("title")]
+            stats["items_seen"] += len(all_titles)
+            titles = all_titles[:MAX_ITEMS_PER_CATEGORY] if MAX_ITEMS_PER_CATEGORY else all_titles
 
-            log(f"Found {len(titles)} items in {category}")
+            if len(titles) == len(all_titles):
+                log(
+                    f"Discovered {accent(len(all_titles), 'cyan')} items in {accent(category, 'white')}.",
+                    level="data",
+                )
+            else:
+                log(
+                    f"Discovered {accent(len(all_titles), 'cyan')} items in {accent(category, 'white')}; "
+                    f"processing {accent(len(titles), 'cyan')}.",
+                    level="data",
+                )
 
-            for title in titles:
+            for item_index, title in enumerate(titles, start=1):
+                log(
+                    f"{item_index:02d}/{len(titles):02d} {accent(title, 'orange')}",
+                    level="item",
+                    indent=2,
+                )
                 opened = await open_item_by_title(tab, title)
 
                 if not opened:
-                    log(f"  Failed to open item: {title}")
+                    stats["items_failed"] += 1
+                    log(f"Failed to open item {accent(title, 'orange')}.", level="error", indent=4)
                     continue
 
+                stats["items_opened"] += 1
                 await browser.wait(0.8)
 
                 selection = await select_first_required_modal_option(tab, title)
                 if selection.get("success"):
+                    stats["selections_succeeded"] += 1
                     log(
-                        "  Selected modal option: "
-                        f"{selection.get('candidate_text', '[no text]')} "
-                        f"(reason={selection.get('reason')}, "
-                        f"state={selection.get('before_selected')}->{selection.get('after_selected')})"
+                        "Selected modal option "
+                        f"{accent(selection.get('candidate_text', '[no text]'), 'green')} "
+                        f"[reason={selection.get('reason')}, "
+                        f"state={format_state_transition(selection.get('before_selected'), selection.get('after_selected'))}]",
+                        level="success",
+                        indent=4,
                     )
                 else:
                     log(
-                        "  Failed to select modal option: "
-                        f"{title} "
-                        f"(reason={selection.get('reason')}, "
+                        "Could not select a modal option "
+                        f"for {accent(title, 'orange')} "
+                        f"[reason={selection.get('reason')}, "
                         f"candidate={selection.get('candidate_text', '')!r}, "
                         f"marker={selection.get('marker_text', '')!r}, "
-                        f"state={selection.get('before_selected')}->{selection.get('after_selected')}, "
-                        f"attempt={selection.get('attempt')})"
+                        f"state={format_state_transition(selection.get('before_selected'), selection.get('after_selected'))}, "
+                        f"attempt={selection.get('attempt')}]",
+                        level="warn",
+                        indent=4,
                     )
 
                 await browser.wait(0.4)
 
                 modifier_rows = await extract_modifier_rows_from_open_modal(tab, title, category)
+                stats["modifier_rows"] += len(modifier_rows)
                 log_modifier_rows(modifier_rows, title)
                 append_modifier_rows(modifier_rows)
+                append_modifier_rows_to_db(modifier_rows)
 
                 closed = await close_open_item_modal(tab, title)
                 if closed:
-                    log(f"  Closed: {title}")
+                    stats["items_closed"] += 1
+                    log(f"Closed modal for {accent(title, 'orange')}.", level="success", indent=4)
                 else:
-                    log(f"  Opened but could not close: {title}")
+                    log(f"Opened but could not close modal for {accent(title, 'orange')}.", level="warn", indent=4)
                     break
 
                 await browser.wait(0.6)
 
         log("")
-        log("Done.")
+        log_section("Run Summary", accent_color="green")
+        log(f"Categories detected  {accent(stats['categories_detected'], 'white')}", level="data", indent=2)
+        log(f"Categories opened    {accent(stats['categories_opened'], 'white')}", level="data", indent=2)
+        log(f"Items discovered     {accent(stats['items_seen'], 'white')}", level="data", indent=2)
+        log(f"Items opened         {accent(stats['items_opened'], 'white')}", level="data", indent=2)
+        log(f"Item open failures   {accent(stats['items_failed'], 'white')}", level="data", indent=2)
+        log(f"Modals closed        {accent(stats['items_closed'], 'white')}", level="data", indent=2)
+        log(f"Selections made      {accent(stats['selections_succeeded'], 'white')}", level="data", indent=2)
+        log(f"Modifier rows saved  {accent(stats['modifier_rows'], 'white')}", level="data", indent=2)
+        log(f"Elapsed time         {accent(format_duration(time.perf_counter() - run_started_at), 'white')}", level="data", indent=2)
+        log("Extraction complete.", level="success")
         await browser.wait(3.0)
 
     finally:
@@ -1569,4 +1864,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    configure_from_args(parse_args())
     uc.loop().run_until_complete(main())

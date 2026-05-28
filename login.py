@@ -1,15 +1,38 @@
 import asyncio
+import argparse
 import os
 from pathlib import Path
 import nodriver as uc
 
 LOGIN_URL = "https://www.doordash.com/consumer/login/"
-PROFILE_DIR = Path("doordash_profile")
+PROFILE_DIR = Path(os.environ.get("DOORDASH_PROFILE_DIR", "doordash_profile"))
 CHROME_PATH = os.environ.get("CHROME_PATH", "/usr/bin/google-chrome")
 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Open DoorDash login in a reusable Chrome profile.")
+    parser.add_argument(
+        "--profile-dir",
+        default=str(PROFILE_DIR),
+        help="Chrome user-data directory. Defaults to DOORDASH_PROFILE_DIR or doordash_profile.",
+    )
+    parser.add_argument(
+        "--chrome-path",
+        default=CHROME_PATH,
+        help="Chrome executable path. Defaults to CHROME_PATH or /usr/bin/google-chrome.",
+    )
+    return parser.parse_args(argv)
+
+
+def configure_from_args(args: argparse.Namespace) -> None:
+    global PROFILE_DIR, CHROME_PATH
+
+    PROFILE_DIR = Path(args.profile_dir)
+    CHROME_PATH = args.chrome_path
 
 
 async def start_browser() -> uc.Browser:
@@ -78,4 +101,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    configure_from_args(parse_args())
     uc.loop().run_until_complete(main())
